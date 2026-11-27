@@ -1,0 +1,101 @@
+name: VM watchdog
+
+# SOURCE OF TRUTH: sloccy/Homelab-Stacks, watchdog/vm-watchdog.yml. This file is published to the
+# public repo sloccy/homelab-watchdog by watchdog/publish.sh; edit it there, not here.
+#
+# Gatus runs on the VM, so it cannot report the VM, Docker, Gatus or the home internet being
+# down. host/heartbeat.sh on the VM writes the time into this repo's "heartbeat" release every
+# 5 minutes, only while Gatus is UP. This alerts when that time gets old. Nothing from the
+# internet has to reach the VM, so the Cloudflare rules can stay as strict as they are.
+#
+# One alert per outage: a release called "watchdog-alerted" is the memory of "already reported".
+# While it exists, a stale beat sends nothing, however many days it lasts. It is the reset too:
+# the first fresh beat deletes it and sends one "back" message. Deleting it by hand while the VM
+# is still down makes the next run alert again.
+#
+# Why a public repo: a private repo on the free plan has 2,000 Actions minutes a month and
+# every run bills at least one; public repos are not limited, so this can run every 5 minutes.
+# Nothing sensitive is in it: the beat is a Unix time, and the Telegram secrets are repo secrets.
+# GitHub's scheduled runs are often 5 to 20 minutes late, so you hear 12 to about 35 minutes
+# after an outage.
+on:
+  schedule:
+    - cron: "*/5 * * * *"
+  workflow_dispatch:
+    inputs:
+      max_age:
+        description: "Minutes of beat age that count as down (testing: use -1 to force an alert)"
+        default: "12"
+
+permissions:
+  contents: write
+
+concurrency:
+  group: vm-watchdog
+  cancel-in-progress: false
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    env:
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      MAX_AGE_MIN: ${{ inputs.max_age || '12' }}
+      TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+      TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+    steps:
+      - name: Check the beat, and report only a change of state
+        run: |
+          set -uo pipefail
+
+          notify() {
+            if [ -z "$TELEGRAM_BOT_TOKEN" ] || [ -z "$TELEGRAM_CHAT_ID" ]; then
+              echo "Telegram secrets not set; skipping"; return 0
+            fi
+            curl -fsS --max-time 10 -o /dev/null \
+              "https://api.telegram.org/bot${TELEGRAM_BOT_TOKEN}/sendMessage" \
+              --data-urlencode "chat_id=${TELEGRAM_CHAT_ID}" \
+              --data-urlencode "text=$1" || echo "Telegram send failed"
+          }
+
+          beat=$(gh release view heartbeat -R "$GITHUB_REPOSITORY" --json body --jq .body 2>/dev/null | tr -dc '0-9')
+          if [ -z "$beat" ]; then
+            fresh=false; reason="There is no heartbeat yet, so the VM has never sent one."
+          else
+            age=$(( ( $(date +%s) - beat ) / 60 ))
+            if [ "$age" -le "$MAX_AGE_MIN" ]; then fresh=true; echo "OK: last beat $age min ago"
+            else fresh=false; reason="The VM's last heartbeat was $age minutes ago (limit $MAX_AGE_MIN)."; fi
+          fi
+
+          # "watchdog-alerted" exists while an alert is outstanding.
+          if gh release view watchdog-alerted -R "$GITHUB_REPOSITORY" >/dev/null 2>&1; then alerted=true; else alerted=false; fi
+
+          if [ "$fresh" = true ]; then
+            if [ "$alerted" = true ]; then
+              gh release delete watchdog-alerted --cleanup-tag -y -R "$GITHUB_REPOSITORY"
+              notify "homelab: the VM is sending its heartbeat again."
+            fi
+          else
+            echo "STALE: $reason"
+            if [ "$alerted" = true ]; then
+              echo "already reported; not repeating the alert"
+            else
+              # Mark first, so a failed Telegram send is not retried every 5 minutes forever.
+              gh release create watchdog-alerted -R "$GITHUB_REPOSITORY" --target main --latest=false \
+                --title "watchdog-alerted" --notes "$reason Reported at $(date -u +%FT%TZ). Deleted when the heartbeat returns."
+              notify "homelab: $reason The VM, Docker, Gatus or the home connection may be down."
+            fi
+          fi
+
+      # GitHub switches scheduled workflows off in a public repo after 60 days without a commit.
+      # The heartbeat is a release, not a commit, so touch a file once a month.
+      - name: Keep the schedule alive
+        run: |
+          set -uo pipefail
+          last=$(gh api "repos/$GITHUB_REPOSITORY/commits?per_page=1" --jq '.[0].commit.committer.date')
+          days=$(( ( $(date +%s) - $(date -d "$last" +%s) ) / 86400 ))
+          echo "last commit $days days ago"
+          [ "$days" -ge 30 ] || exit 0
+          sha=$(gh api "repos/$GITHUB_REPOSITORY/contents/keepalive.txt" --jq .sha 2>/dev/null || true)
+          gh api -X PUT "repos/$GITHUB_REPOSITORY/contents/keepalive.txt" \
+            -f message="keepalive: stop GitHub disabling the schedule" \
+            -f content="$(date -u +%FT%TZ | base64)" ${sha:+-f sha="$sha"} >/dev/null
