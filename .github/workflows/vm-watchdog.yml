@@ -57,7 +57,15 @@ jobs:
               --data-urlencode "text=$1" || echo "Telegram send failed"
           }
 
-          beat=$(gh release view heartbeat -R "$GITHUB_REPOSITORY" --json body --jq .body 2>/dev/null | tr -dc '0-9')
+          # A GitHub API error is not a dead VM: only "release not found" counts as missing. Any other
+          # failure ends the run without alerting (the run shows red; the next one tries again).
+          if ! out=$(gh release view heartbeat -R "$GITHUB_REPOSITORY" --json body --jq .body 2>&1); then
+            case "$out" in
+              *"release not found"*) out="" ;;
+              *) echo "GitHub API error, not alerting: $out"; exit 1 ;;
+            esac
+          fi
+          beat=$(printf %s "$out" | tr -dc '0-9')
           if [ -z "$beat" ]; then
             fresh=false; reason="There is no heartbeat yet, so the VM has never sent one."
           else
@@ -67,7 +75,13 @@ jobs:
           fi
 
           # "watchdog-alerted" exists while an alert is outstanding.
-          if gh release view watchdog-alerted -R "$GITHUB_REPOSITORY" >/dev/null 2>&1; then alerted=true; else alerted=false; fi
+          if out=$(gh release view watchdog-alerted -R "$GITHUB_REPOSITORY" 2>&1); then alerted=true
+          else
+            case "$out" in
+              *"release not found"*) alerted=false ;;
+              *) echo "GitHub API error, not alerting: $out"; exit 1 ;;
+            esac
+          fi
 
           if [ "$fresh" = true ]; then
             if [ "$alerted" = true ]; then
