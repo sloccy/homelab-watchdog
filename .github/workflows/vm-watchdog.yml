@@ -5,7 +5,7 @@ name: VM watchdog
 #
 # Gatus runs on the VM, so it cannot report the VM, Docker, Gatus or the home internet being
 # down. host/heartbeat.sh on the VM writes the time into this repo's "heartbeat" release every
-# 5 minutes, only while Gatus is UP. This alerts when that time gets old. Nothing from the
+# minute, only while Gatus is UP. This alerts when that time gets old. Nothing from the
 # internet has to reach the VM, so the Cloudflare rules can stay as strict as they are.
 #
 # One alert per outage: a release called "watchdog-alerted" is the memory of "already reported".
@@ -16,8 +16,8 @@ name: VM watchdog
 # Why a public repo: a private repo on the free plan has 2,000 Actions minutes a month and
 # every run bills at least one; public repos are not limited, so this can run every 5 minutes.
 # Nothing sensitive is in it: the beat is a Unix time, and the Telegram secrets are repo secrets.
-# GitHub's scheduled runs are often 5 to 20 minutes late, so you hear 12 to about 35 minutes
-# after an outage.
+# The limit is 5 minutes (4 missed beats). The rest of the delay is GitHub's schedule: runs are
+# often 5 to 20 minutes late, so you hear about 5 to 25 minutes after an outage.
 on:
   schedule:
     - cron: "*/5 * * * *"
@@ -25,7 +25,7 @@ on:
     inputs:
       max_age:
         description: "Minutes of beat age that count as down (testing: use -1 to force an alert)"
-        default: "12"
+        default: "5"
 
 permissions:
   contents: write
@@ -39,7 +39,7 @@ jobs:
     runs-on: ubuntu-latest
     env:
       GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-      MAX_AGE_MIN: ${{ inputs.max_age || '12' }}
+      MAX_AGE_MIN: ${{ inputs.max_age || '5' }}
       TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
       TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
     steps:
@@ -79,10 +79,12 @@ jobs:
             if [ "$alerted" = true ]; then
               echo "already reported; not repeating the alert"
             else
-              # Mark first, so a failed Telegram send is not retried every 5 minutes forever.
-              gh release create watchdog-alerted -R "$GITHUB_REPOSITORY" --target main --latest=false \
-                --title "watchdog-alerted" --notes "$reason Reported at $(date -u +%FT%TZ). Deleted when the heartbeat returns."
-              notify "homelab: $reason The VM, Docker, Gatus or the home connection may be down."
+              # Creating the release is the lock: only the run that creates it sends the message, so
+              # two overlapping runs cannot both alert, and a failed send is not retried for days.
+              if gh release create watchdog-alerted -R "$GITHUB_REPOSITORY" --target main --latest=false \
+                  --title "watchdog-alerted" --notes "$reason Reported at $(date -u +%FT%TZ). Deleted when the heartbeat returns."; then
+                notify "homelab: $reason The VM, Docker, Gatus or the home connection may be down."
+              fi
             fi
           fi
 
