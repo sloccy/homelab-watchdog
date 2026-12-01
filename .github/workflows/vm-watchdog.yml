@@ -4,7 +4,7 @@ name: VM watchdog
 # public repo sloccy/homelab-watchdog by watchdog/publish.sh; edit it there, not here.
 #
 # Gatus runs on the VM, so it cannot report the VM, Docker, Gatus or the home internet being
-# down. host/heartbeat.sh on the VM writes the time into this repo's "heartbeat" release every
+# down. the heartbeat container (gatus/heartbeat.sh) on the VM writes the time into this repo's "heartbeat" release every
 # minute, only while Gatus is UP. This alerts when that time gets old. Nothing from the
 # internet has to reach the VM, so the Cloudflare rules can stay as strict as they are.
 #
